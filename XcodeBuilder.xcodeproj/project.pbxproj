@@ -1,0 +1,194 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 54;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		03A64172976842E2B7E3F101 /* Selections.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03A64172976842E2B7E3F102 /* Selections.swift */; };
+		1D3A048E6CC1DD90F9865CFB /* Builder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD96E350B82A965A72A5A509 /* Builder.swift */; };
+		84FE6BCBC65FE05041D59979 /* Console.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4D476B1D581354E278E9097 /* Console.swift */; };
+		AD6985938293351461940726 /* XcodeBuilderApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45192AFDE442273DB6E55B75 /* XcodeBuilderApp.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		03A64172976842E2B7E3F102 /* Selections.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Selections.swift; sourceTree = "<group>"; };
+		0434AAE72BB70402F7ECDE77 /* XcodeBuilder.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = XcodeBuilder.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		45192AFDE442273DB6E55B75 /* XcodeBuilderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = XcodeBuilderApp.swift; sourceTree = "<group>"; };
+		B4D476B1D581354E278E9097 /* Console.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Console.swift; sourceTree = "<group>"; };
+		BD96E350B82A965A72A5A509 /* Builder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Builder.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		2873976A5AC2A5F0DF8EAD87 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				0434AAE72BB70402F7ECDE77 /* XcodeBuilder.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		61FC3BCD4DD14EB24335671B = {
+			isa = PBXGroup;
+			children = (
+				AE25780F3F6FBFCC5A94E94D /* XcodeBuilder */,
+				2873976A5AC2A5F0DF8EAD87 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AE25780F3F6FBFCC5A94E94D /* XcodeBuilder */ = {
+			isa = PBXGroup;
+			children = (
+				BD96E350B82A965A72A5A509 /* Builder.swift */,
+				B4D476B1D581354E278E9097 /* Console.swift */,
+				03A64172976842E2B7E3F102 /* Selections.swift */,
+				45192AFDE442273DB6E55B75 /* XcodeBuilderApp.swift */,
+			);
+			path = XcodeBuilder;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		76E82B493AAFEAC43A760776 /* XcodeBuilder */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 234166F5D4750AA3E79CD4D1 /* Build configuration list for PBXNativeTarget "XcodeBuilder" */;
+			buildPhases = (
+				3D1050A70B412906F5B5F0CE /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = XcodeBuilder;
+			packageProductDependencies = (
+			);
+			productName = XcodeBuilder;
+			productReference = 0434AAE72BB70402F7ECDE77 /* XcodeBuilder.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AC15FA3F7212E7A69FE5C002 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = D40E063349F1720363F232D2 /* Build configuration list for PBXProject "XcodeBuilder" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 61FC3BCD4DD14EB24335671B;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 54;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				76E82B493AAFEAC43A760776 /* XcodeBuilder */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		3D1050A70B412906F5B5F0CE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1D3A048E6CC1DD90F9865CFB /* Builder.swift in Sources */,
+				84FE6BCBC65FE05041D59979 /* Console.swift in Sources */,
+				03A64172976842E2B7E3F101 /* Selections.swift in Sources */,
+				AD6985938293351461940726 /* XcodeBuilderApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		2C15273BD4E92C3EABB8BFAA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		800D5FEBD89CE0725516C7C1 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_IDENTITY = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Xcode Builder";
+				INFOPLIST_KEY_LSUIElement = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.XcodeBuilder;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		9C68CDFF0EC75D18A70ACE56 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_IDENTITY = "-";
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Xcode Builder";
+				INFOPLIST_KEY_LSUIElement = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = local.XcodeBuilder;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		A310F732073E975E78AED512 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		234166F5D4750AA3E79CD4D1 /* Build configuration list for PBXNativeTarget "XcodeBuilder" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9C68CDFF0EC75D18A70ACE56 /* Debug */,
+				800D5FEBD89CE0725516C7C1 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D40E063349F1720363F232D2 /* Build configuration list for PBXProject "XcodeBuilder" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A310F732073E975E78AED512 /* Debug */,
+				2C15273BD4E92C3EABB8BFAA /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = AC15FA3F7212E7A69FE5C002 /* Project object */;
+}

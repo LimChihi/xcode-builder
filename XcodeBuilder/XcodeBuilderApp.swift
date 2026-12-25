@@ -1,0 +1,694 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import UserNotifications
+
+@main
+struct XcodeBuilderApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    var body: some Scene {
+        MenuBarExtra {
+            Panel(projects: delegate.projects, showConsole: delegate.showConsole)
+        } label: {
+            if let builder = delegate.projects.current {
+                StatusIcon(builder: builder).id(builder.project.id)
+            } else {
+                Image(systemName: "hammer")
+            }
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+@MainActor
+private func statusButton(in view: NSView) -> NSStatusBarButton? {
+    if let button = view as? NSStatusBarButton { return button }
+    return view.subviews.lazy.compactMap { statusButton(in: $0) }.first
+}
+
+@MainActor
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+    lazy var projects = Projects { [weak self] builder in
+        if self?.defaults.bool(forKey: "expandOnFailure") == true { self?.showConsole(builder) }
+    }
+    private let defaults = UserDefaults.standard
+
+    private func makeConsoleWindow(for builder: Builder) -> NSWindow {
+        let console = LogConsole(builder: builder)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: console))
+        window.title = console.title
+        window.representedURL = builder.project.url
+        if let close = window.standardWindowButton(.closeButton) {
+            close.keyEquivalent = "w"
+            close.keyEquivalentModifierMask = .command
+        }
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 820, height: 480))
+        window.center()
+        window.setFrameAutosaveName("LogConsole:\(builder.project.id)")
+        window.delegate = self
+        builder.consoleWindow = window
+        return window
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let builder = projects.builders.values.first(where: { $0.consoleWindow === window }) else { return }
+        builder.consoleWindow = nil
+    }
+
+    func showConsole(_ builder: Builder) {
+        let consoleWindow = builder.consoleWindow ?? makeConsoleWindow(for: builder)
+        let scrollToEnd = !consoleWindow.isVisible && !builder.finding
+        NSApp.activate()
+        consoleWindow.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive { consoleWindow.orderFrontRegardless() }
+        builder.console.flush()
+        if scrollToEnd { builder.console.scrollToEnd() }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = self
+        NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { [weak self] event in
+            guard let self, event.type == .rightMouseDown || event.modifierFlags.contains(.control),
+                  let view = event.window?.contentView, let button = statusButton(in: view) else { return event }
+            let menu = NSMenu()
+            let notifications = menu.addItem(withTitle: "构建结果通知", action: #selector(toggleNotifications), keyEquivalent: "")
+            notifications.target = self
+            notifications.state = defaults.bool(forKey: "buildNotifications") ? .on : .off
+            let logs = menu.addItem(withTitle: "失败时自动打开日志", action: #selector(toggleLogs), keyEquivalent: "")
+            logs.target = self
+            logs.state = defaults.bool(forKey: "expandOnFailure") ? .on : .off
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "退出 Xcode Builder", action: #selector(quit), keyEquivalent: "q").target = self
+            NSMenu.popUpContextMenu(menu, with: event, for: button)
+            return nil
+        }
+    }
+
+    @objc private func quit() {
+        NSApp.terminate(nil)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        projects.stopAll()
+    }
+
+    @objc private func toggleLogs() {
+        defaults.set(!defaults.bool(forKey: "expandOnFailure"), forKey: "expandOnFailure")
+    }
+
+    @objc private func toggleNotifications() {
+        if defaults.bool(forKey: "buildNotifications") {
+            defaults.set(false, forKey: "buildNotifications")
+            return
+        }
+        Task {
+            do {
+                let allowed = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+                defaults.set(allowed, forKey: "buildNotifications")
+                if !allowed {
+                    let alert = NSAlert()
+                    alert.messageText = "通知已被关闭"
+                    alert.informativeText = "请在系统设置 → 通知中允许 Xcode Builder 发送通知，再开启构建结果通知。"
+                    alert.runModal()
+                }
+            } catch {
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+}
+
+private struct StatusIcon: View {
+    let builder: Builder
+    @State private var angle = 0.0
+
+    var body: some View {
+        let loading = builder.phase == .ready && builder.devices.isEmpty && builder.refreshing
+        let phase = loading ? Builder.Phase.loading : builder.phase
+        if phase == .building {
+            progressIcon
+                .accessibilityLabel(buildTitle)
+                .task(id: buildTitle) {
+                    // MenuBarExtra doesn't forward .help to the status button.
+                    let button = NSApp.windows.lazy.compactMap(\.contentView).compactMap { statusButton(in: $0) }.first
+                    defer { button?.toolTip = nil }
+                    while !Task.isCancelled {
+                        let elapsed = Duration.seconds(Int(-builder.buildStarted.timeIntervalSinceNow))
+                        let time = elapsed.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1)))
+                        let title = "\(buildTitle) · \(time)"
+                        if button?.toolTip != title { button?.toolTip = title }
+                        let waiting = builder.buildPercent == nil
+                        if waiting { angle += 30 }
+                        try? await Task.sleep(for: .milliseconds(waiting ? 100 : 1000))
+                    }
+                }
+        } else {
+            let title = "Xcode Builder · \(phase.rawValue)"
+            Image(systemName: phase.symbol)
+                .accessibilityLabel(title)
+                .help(title)
+        }
+    }
+
+    private var buildTitle: String {
+        "\(builder.scheme) · \(builder.buildStep)" + (builder.buildPercent.map { " · \($0)%" } ?? "")
+    }
+
+    private var progressIcon: Image {
+        let percent = builder.buildPercent
+        let renderer = ImageRenderer(content: HStack(spacing: 2) {
+            ZStack {
+                Circle().stroke(.black.opacity(0.25), lineWidth: 1.5)
+                Circle().trim(from: 0, to: percent.map { CGFloat($0) / 100 } ?? 0.25)
+                    .stroke(.black, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .rotationEffect(.degrees(percent == nil ? angle - 90 : -90))
+                Image(systemName: "hammer.fill").font(.system(size: 8.5))
+            }
+            .frame(width: 16, height: 16).padding(1)
+            if let percent {
+                Text("\(percent)%").font(.system(size: 13, weight: .medium)).monospacedDigit()
+                    .lineLimit(1).minimumScaleFactor(0.85).frame(width: 34)
+            }
+        })
+        renderer.scale = 2
+        guard let image = renderer.nsImage else { return Image(systemName: "hammer") }
+        image.isTemplate = true
+        image.accessibilityDescription = buildTitle
+        return Image(nsImage: image)
+    }
+}
+
+extension Builder.Phase {
+    var symbol: String {
+        switch self {
+        case .ready, .building: "hammer"
+        case .loading: "ellipsis.circle"
+        case .installing: "arrow.down.to.line"
+        case .running: "play.fill"
+        case .built: "checkmark.circle.fill"
+        case .finished: "flag.checkered"
+        case .stopped: "stop.circle"
+        case .failed: "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+private struct Panel: View {
+    let projects: Projects
+    let showConsole: (Builder) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                projectMenu
+                Spacer(minLength: 0)
+                if let builder = projects.current {
+                    actions(builder).fixedSize()
+                } else {
+                    Button("打开工程…", action: openProject).keyboardShortcut("o")
+                }
+            }
+            .frame(height: projects.current == nil ? 56 : 76)
+            if let builder = projects.current {
+                ProjectDetails(builder: builder) { showConsole(builder) }
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(width: 396)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { projects.refreshBranches() }
+        .task(id: projects.current?.project.id) { await projects.current?.refreshDevices(reuseDestinations: true) }
+    }
+
+    private func openProject() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = Project.packages + [.folder]
+        panel.canChooseDirectories = true
+        panel.treatsFilePackagesAsDirectories = false
+        panel.prompt = "打开"
+        panel.message = "选择 .xcodeproj、.xcworkspace 或包含工程的文件夹。"
+        NSApp.activate()
+        while panel.runModal() == .OK, let url = panel.url {
+            do {
+                let candidates = try Project.candidates(at: url)
+                if candidates.count == 1 {
+                    projects.open(candidates[0])
+                    return
+                }
+                panel.directoryURL = url
+                panel.message = candidates.isEmpty ? "此文件夹中没有工程，请选择其他位置。" : "这里有多个工程，请选择要打开的文件。"
+            } catch {
+                panel.message = error.localizedDescription
+            }
+        }
+    }
+
+    private var projectMenu: some View {
+        Menu {
+            if let project = projects.recentProjects.first {
+                Section("最近打开") {
+                    ForEach(projects.recentProjects) { item in
+                        let detail = [item.branch ?? "", item.qualifier(in: projects.recentProjects)]
+                            .filter { !$0.isEmpty }.joined(separator: " · ")
+                        let name = detail.isEmpty ? item.name : "\(item.name)  —  \(detail)"
+                        let phase = projects.builders[item.id]?.phase ?? .ready
+                        let title = phase == .ready ? name : "\(name) · \(phase.rawValue)"
+                        Button {
+                            projects.open(item.url)
+                        } label: {
+                            if item.id == project.id { Label(title, systemImage: "checkmark") }
+                            else { Text(title) }
+                        }
+                    }
+                }
+                Divider()
+                Button("打开其他工程…", action: openProject).keyboardShortcut("o")
+                Divider()
+            }
+            Button("退出 Xcode Builder") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        } label: {
+            if let project = projects.recentProjects.first {
+                let qualifier = project.qualifier(in: projects.recentProjects)
+                HStack(spacing: 10) {
+                    Image(nsImage: NSWorkspace.shared.icon(forFile: project.id))
+                        .resizable().frame(width: 46, height: 46).padding(.leading, -6)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(project.name).font(.system(size: 16, weight: .semibold))
+                            if !qualifier.isEmpty {
+                                Text("· \(qualifier)").foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                        }
+                        if let branch = project.branch {
+                            Label(branch, systemImage: "arrow.triangle.branch").foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.callout).lineLimit(1).truncationMode(.middle)
+                }
+                .contentShape(Rectangle())
+            } else {
+                HStack(spacing: 6) {
+                    Label("Xcode Builder", systemImage: "hammer").font(.headline)
+                    Image(systemName: "chevron.down").font(.caption2.bold()).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .menuStyle(.button).buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .help(projects.current?.project.id ?? "Xcode Builder")
+    }
+
+    private func actions(_ builder: Builder) -> some View {
+        HStack(spacing: 8) {
+            if builder.busy {
+                Button { builder.stop() } label: {
+                    Label("停止", systemImage: "stop.fill")
+                        .foregroundStyle(.red).frame(width: 76, height: 32)
+                        .background(.red.opacity(0.1), in: Capsule())
+                }
+                .keyboardShortcut(".").buttonStyle(.plain)
+            } else {
+                Button("构建", systemImage: "hammer") { builder.build(run: false) }
+                    .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
+                    .keyboardShortcut("b").disabled(!builder.canBuild)
+                    .help("仅构建（⌘B）")
+                Button { builder.build(run: true) } label: {
+                    Label("运行", systemImage: "play.fill")
+                        .foregroundStyle(.white).frame(width: 76, height: 32)
+                        .background(Color.accentColor, in: Capsule())
+                }
+                .keyboardShortcut("r").buttonStyle(.plain).disabled(!builder.canBuild)
+                .help("构建并运行（⌘R）")
+            }
+        }
+        .controlSize(.large)
+    }
+}
+
+@MainActor
+private struct IDE: Identifiable {
+    let id: String
+    let name: String
+    let url: URL
+    var icon: NSImage { NSWorkspace.shared.icon(forFile: url.path) }
+
+    private static let known = [(id: "com.apple.dt.Xcode", name: "Xcode"),
+                                (id: "com.microsoft.VSCode", name: "Visual Studio Code")]
+    static var installed: [IDE] {
+        known.compactMap { item in
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item.id) else { return nil }
+            return IDE(id: item.id, name: item.name, url: url)
+        }
+    }
+
+    static var lastUsed: IDE? {
+        guard let path = UserDefaults.standard.string(forKey: "lastIDE"),
+              FileManager.default.fileExists(atPath: path) else { return installed.first }
+        return at(URL(filePath: path))
+    }
+
+    private static func at(_ url: URL) -> IDE {
+        let id = Bundle(url: url)?.bundleIdentifier ?? url.path
+        let name = known.first { $0.id == id }?.name ?? url.deletingPathExtension().lastPathComponent
+        return IDE(id: id, name: name, url: url)
+    }
+
+    static func choose() -> IDE? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.directoryURL = URL(filePath: "/Applications")
+        panel.prompt = "选择"
+        panel.message = "选择默认 IDE。"
+        NSApp.activate()
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return at(url)
+    }
+
+    func remember() {
+        UserDefaults.standard.set(url.path, forKey: "lastIDE")
+    }
+
+    func open(_ project: Project) {
+        remember()
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.open([id == "com.apple.dt.Xcode" ? project.url : project.folder], withApplicationAt: url,
+                                configuration: configuration) { _, error in
+            guard let error else { return }
+            Task { @MainActor in NSAlert(error: error).runModal() }
+        }
+    }
+}
+
+private struct ProjectDetails: View {
+    let builder: Builder
+    let showConsole: () -> Void
+    @State private var ide = IDE.lastUsed
+
+    private var ideChoices: [IDE] {
+        let installed = IDE.installed
+        guard let ide, !installed.contains(where: { $0.url == ide.url }) else { return installed }
+        return [ide] + installed
+    }
+
+    var body: some View {
+        Divider()
+        HStack(spacing: 8) {
+            options.disabled(builder.busy)
+            Spacer(minLength: 0)
+            Button(action: showConsole) {
+                Image(systemName: "terminal")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("打开控制台")
+            .help("打开控制台")
+            HStack(spacing: 0) {
+                Button {
+                    ide?.open(builder.project)
+                } label: {
+                    Group {
+                        if let ide {
+                            Image(nsImage: ide.icon).resizable().scaledToFit()
+                        } else {
+                            Image(systemName: "chevron.left.forwardslash.chevron.right").foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 16, height: 16)
+                    .frame(width: 20, height: 30)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(ide == nil)
+                .accessibilityLabel(ide.map { "使用 \($0.name) 打开" } ?? "打开 IDE")
+                .help(ide.map { "使用 \($0.name) 打开" } ?? "打开 IDE")
+                Menu {
+                    ForEach(ideChoices) { item in
+                        Button {
+                            ide = item
+                            item.remember()
+                        } label: {
+                            HStack {
+                                Image(nsImage: item.icon).resizable().frame(width: 16, height: 16)
+                                Text(item.name)
+                                if item.url == ide?.url { Image(systemName: "checkmark") }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("选择其他 IDE…") {
+                        guard let selected = IDE.choose() else { return }
+                        ide = selected
+                        selected.remember()
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .accessibilityLabel("切换 IDE")
+                .help("切换 IDE")
+            }
+        }
+        .frame(height: 44)
+        .background {
+            Button {
+                builder.finding = true
+                showConsole()
+            } label: { EmptyView() }
+            .keyboardShortcut("f").buttonStyle(.plain)
+        }
+        if builder.phase == .building {
+            buildProgress
+        }
+        if builder.phase == .failed {
+            HStack {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                Text(builder.failure).lineLimit(2).help(builder.failure)
+                Spacer()
+                Button("查看失败日志") {
+                    builder.showRuntime = builder.runtimeFailure
+                    showConsole()
+                }
+                .buttonStyle(.link)
+            }
+            .font(.callout).padding(.bottom, 10)
+        }
+    }
+
+    private var options: some View {
+        let device = builder.device
+        let searching = builder.phase == .loading || builder.refreshing
+        let prompt = builder.devices.contains(where: \.available) ? "选择设备…" : "没有可用设备"
+        return HStack(spacing: 9) {
+            Menu {
+                if builder.appSchemes.isEmpty {
+                    schemeItems(builder.schemes)
+                } else {
+                    Section("应用") { schemeItems(builder.appSchemes) }
+                    Section("其他") { schemeItems(builder.schemes.filter { !builder.appSchemes.contains($0) }) }
+                }
+            } label: {
+                Label(builder.scheme.isEmpty ? "Scheme" : builder.scheme, systemImage: "cube")
+                    .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .disabled(builder.schemes.isEmpty)
+            .help("Scheme · \(builder.scheme)")
+            Image(systemName: "chevron.right").font(.caption2)
+            Menu {
+                if !builder.recentDevices.isEmpty {
+                    Section("最近使用") { deviceItems(builder.recentDevices) }
+                }
+                Section("所有设备") { deviceItems(builder.devices) }
+                if !searching && !builder.devices.contains(where: \.available) {
+                    Text("请检查设备连接或模拟器运行时")
+                }
+                Divider()
+                Button("刷新设备列表") { Task { await builder.refreshDevices() } }
+                    .disabled(builder.refreshing)
+            } label: {
+                HStack(spacing: 6) {
+                    Label(device?.name ?? (searching ? "查找中…" : prompt), systemImage: device?.symbol ?? "iphone")
+                    if let device, device.platform != "macOS" {
+                        Text(device.simulated ? "模拟器" : "真机").font(.caption).fixedSize()
+                    }
+                }
+                .padding(.vertical, 6).contentShape(Rectangle())
+            }
+            .help(device?.title ?? "选择设备")
+        }
+        .lineLimit(1).truncationMode(.middle)
+        .font(.callout).foregroundStyle(builder.busy ? .primary : .secondary)
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+    }
+
+    private func schemeItems(_ schemes: [String]) -> some View {
+        ForEach(schemes, id: \.self) { scheme in
+            Button {
+                builder.scheme = scheme
+            } label: {
+                if scheme == builder.scheme { Label(scheme, systemImage: "checkmark") }
+                else { Text(scheme) }
+            }
+        }
+    }
+
+    private func deviceItems(_ devices: [Device]) -> some View {
+        ForEach(devices) { device in
+            Button {
+                builder.select(device)
+            } label: {
+                if device.id == builder.device?.id { Label(device.title, systemImage: "checkmark") }
+                else { Text(device.title) }
+            }
+            .disabled(!device.available)
+        }
+    }
+
+    private var buildProgress: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Text(builder.buildStep).lineLimit(1).truncationMode(.middle).help(builder.buildStep)
+                Spacer(minLength: 0)
+                if let percent = builder.buildPercent {
+                    Text("\(percent)%").fixedSize()
+                    Text("·").foregroundStyle(.secondary)
+                }
+                Text(builder.buildStarted, style: .timer).foregroundStyle(.secondary).fixedSize()
+            }
+            .font(.callout).monospacedDigit()
+            if let percent = builder.buildPercent {
+                Capsule().fill(.tint)
+                    .scaleEffect(x: CGFloat(percent) / 100, anchor: .leading)
+                    .background(.quaternary, in: Capsule())
+                    .frame(height: 3)
+            } else {
+                ProgressView().progressViewStyle(.linear).controlSize(.small)
+                    .scaleEffect(y: 0.5).frame(height: 3)
+            }
+            if builder.buildFile != nil || builder.buildTasks != nil {
+                HStack(spacing: 8) {
+                    Text(builder.buildFile ?? "构建任务")
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(builder.buildFile.map { "最近编译 · \($0)" } ?? "构建任务")
+                    Spacer(minLength: 0)
+                    if let tasks = builder.buildTasks {
+                        Text(tasks).monospacedDigit().fixedSize()
+                            .help("已完成任务 / 当前已发现任务")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.bottom, 12)
+    }
+}
+
+private struct LogConsole: View {
+    @Bindable var builder: Builder
+    @State private var query = ""
+    @FocusState private var searchFocused: Bool
+
+    var title: String {
+        [builder.project.name, builder.device?.name].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func startFind() {
+        builder.finding = true
+        searchFocused = true
+    }
+
+    private var searchBar: some View {
+        let console = builder.console
+        return HStack(spacing: 9) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                TextField("搜索当前日志", text: $query)
+                    .textFieldStyle(.plain).foregroundStyle(.primary)
+                    .focused($searchFocused)
+                    .onSubmit { console.moveMatch(by: NSEvent.modifierFlags.contains(.shift) ? -1 : 1) }
+                if !query.isEmpty {
+                    Text(console.matchCount == 0 ? "未找到" : "\(console.current + 1) / \(console.matchCount)")
+                        .font(.caption).monospacedDigit().fixedSize()
+                    Button("清除搜索内容", systemImage: "xmark.circle.fill") {
+                        query = ""
+                        searchFocused = true
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8).frame(height: 27)
+            .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor.opacity(searchFocused ? 0.65 : 0))
+            }
+            HStack(spacing: 2) {
+                Button("上一处", systemImage: "chevron.up") { console.moveMatch(by: -1) }
+                    .keyboardShortcut(.return, modifiers: .shift).help("上一处（⇧↩）")
+                Button("下一处", systemImage: "chevron.down") { console.moveMatch(by: 1) }.help("下一处（↩）")
+            }
+            .labelStyle(.iconOnly).disabled(console.matchCount < 2)
+            Button("完成") { builder.finding = false }
+                .buttonStyle(.link).keyboardShortcut(.cancelAction)
+        }
+        .font(.callout)
+        .onAppear { searchFocused = true }
+    }
+
+    var body: some View {
+        let console = builder.console
+        return VStack(spacing: 9) {
+            HStack(spacing: 14) {
+                Picker("日志", selection: $builder.showRuntime) {
+                    Text("构建日志").tag(false)
+                    Text("运行日志").tag(true)
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 148)
+                Spacer()
+                Button("搜索", systemImage: "magnifyingglass", action: startFind)
+                    .keyboardShortcut("f").help("搜索当前日志（⌘F）")
+                Group {
+                    Button("复制", systemImage: "doc.on.doc") { console.copy() }.help("复制全部日志")
+                    Button("清空", systemImage: "trash") { console.clear() }.help("清空当前日志")
+                }.disabled(console.isEmpty)
+            }
+            .buttonStyle(.borderless).labelStyle(.iconOnly)
+            .frame(height: 30)
+            if builder.finding { searchBar }
+            ConsoleView(console: console)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    if console.isEmpty {
+                        Label(builder.showRuntime ? "运行后显示 print、NSLog 和 Logger 输出" : "构建后显示编译输出",
+                              systemImage: "terminal").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: builder.finding ? query : "") { _, value in console.find(value) }
+                .onAppear {
+                    console.flush()
+                    if builder.finding { console.find(query) }
+                    else { console.scrollToEnd() }
+                }
+                .onDisappear { console.find("") }
+                .id(builder.showRuntime)
+        }
+        .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 16)
+        .frame(minWidth: 460, minHeight: 260)
+        .navigationTitle(title)
+    }
+}
