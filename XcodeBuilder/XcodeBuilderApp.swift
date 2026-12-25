@@ -335,30 +335,35 @@ private struct Panel: View {
 
 @MainActor
 private struct IDE: Identifiable {
-    let id: String
+    let bundleIdentifier: String
     let name: String
     let url: URL
+    nonisolated var id: String { url.path }
     var icon: NSImage { NSWorkspace.shared.icon(forFile: url.path) }
 
     private static let known = [(id: "com.apple.dt.Xcode", name: "Xcode"),
                                 (id: "com.microsoft.VSCode", name: "Visual Studio Code")]
-    static var installed: [IDE] {
-        known.compactMap { item in
-            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: item.id) else { return nil }
-            return IDE(id: item.id, name: item.name, url: url)
+    static let installed: [IDE] = known.flatMap { item in
+        let urls = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: item.id)
+        return urls.map { url in
+            let name = urls.count > 1 ? url.deletingPathExtension().lastPathComponent : item.name
+            return IDE(bundleIdentifier: item.id, name: name, url: url)
         }
     }
 
     static var lastUsed: IDE? {
         guard let path = UserDefaults.standard.string(forKey: "lastIDE"),
               FileManager.default.fileExists(atPath: path) else { return installed.first }
-        return at(URL(filePath: path))
+        let url = URL(filePath: path)
+        return installed.first { $0.url.path == url.path } ?? at(url)
     }
 
     private static func at(_ url: URL) -> IDE {
-        let id = Bundle(url: url)?.bundleIdentifier ?? url.path
-        let name = known.first { $0.id == id }?.name ?? url.deletingPathExtension().lastPathComponent
-        return IDE(id: id, name: name, url: url)
+        let bundleIdentifier = Bundle(url: url)?.bundleIdentifier ?? url.path
+        let knownName = known.first { $0.id == bundleIdentifier }?.name
+        let name = bundleIdentifier == "com.apple.dt.Xcode" ? url.deletingPathExtension().lastPathComponent
+                                                              : knownName ?? url.deletingPathExtension().lastPathComponent
+        return IDE(bundleIdentifier: bundleIdentifier, name: name, url: url)
     }
 
     static func choose() -> IDE? {
@@ -381,7 +386,7 @@ private struct IDE: Identifiable {
         remember()
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        NSWorkspace.shared.open([id == "com.apple.dt.Xcode" ? project.url : project.folder], withApplicationAt: url,
+        NSWorkspace.shared.open([bundleIdentifier == "com.apple.dt.Xcode" ? project.url : project.folder], withApplicationAt: url,
                                 configuration: configuration) { _, error in
             guard let error else { return }
             Task { @MainActor in NSAlert(error: error).runModal() }
@@ -396,7 +401,7 @@ private struct ProjectDetails: View {
 
     private var ideChoices: [IDE] {
         let installed = IDE.installed
-        guard let ide, !installed.contains(where: { $0.url == ide.url }) else { return installed }
+        guard let ide, !installed.contains(where: { $0.url.path == ide.url.path }) else { return installed }
         return [ide] + installed
     }
 
@@ -441,7 +446,7 @@ private struct ProjectDetails: View {
                             HStack {
                                 Image(nsImage: item.icon).resizable().frame(width: 16, height: 16)
                                 Text(item.name)
-                                if item.url == ide?.url { Image(systemName: "checkmark") }
+                                if item.url.path == ide?.url.path { Image(systemName: "checkmark") }
                             }
                         }
                     }
