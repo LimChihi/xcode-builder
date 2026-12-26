@@ -10,8 +10,11 @@ struct XcodeBuilderApp: App {
         MenuBarExtra {
             Panel(projects: delegate.projects, showConsole: delegate.showConsole)
         } label: {
-            if let builder = delegate.projects.current {
-                StatusIcon(builder: builder).id(builder.project.id)
+            let projects = delegate.projects
+            if let builder = projects.queue.pending.first ?? projects.unreadFailures.first
+                ?? projects.queue.running.first ?? projects.current?.builder {
+                StatusIcon(builder: builder, runningCount: projects.queue.running.filter { $0.phase == .running }.count,
+                           searching: projects.current?.refreshing == true).id(builder.id)
             } else {
                 Image(systemName: "hammer")
             }
@@ -34,7 +37,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private let defaults = UserDefaults.standard
 
     private func makeConsoleWindow(for builder: Builder) -> NSWindow {
-        let console = LogConsole(builder: builder)
+        let console = LogConsole(builder: builder, projects: projects)
         let window = NSWindow(contentViewController: NSHostingController(rootView: console))
         window.title = console.title
         window.representedURL = builder.project.url
@@ -45,7 +48,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         window.isReleasedWhenClosed = false
         window.setContentSize(NSSize(width: 820, height: 480))
         window.center()
-        window.setFrameAutosaveName("LogConsole:\(builder.project.id)")
+        window.setFrameAutosaveName("LogConsole:\(builder.project.id):\(builder.scheme):\(builder.device?.id ?? "")")
         window.delegate = self
         builder.consoleWindow = window
         return window
@@ -53,11 +56,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
-              let builder = projects.builders.values.first(where: { $0.consoleWindow === window }) else { return }
+              let builder = projects.selections.values.lazy.compactMap({ $0.builder(for: window) }).first else { return }
         builder.consoleWindow = nil
     }
 
     func showConsole(_ builder: Builder) {
+        builder.unreadFailure = false
         let consoleWindow = builder.consoleWindow ?? makeConsoleWindow(for: builder)
         let scrollToEnd = !consoleWindow.isVisible && !builder.finding
         NSApp.activate()
@@ -127,10 +131,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
 private struct StatusIcon: View {
     let builder: Builder
+    let runningCount: Int
+    let searching: Bool
     @State private var angle = 0.0
 
     var body: some View {
-        let loading = builder.phase == .ready && builder.devices.isEmpty && builder.refreshing
+        let loading = builder.phase == .ready && builder.device == nil && searching
         let phase = loading ? Builder.Phase.loading : builder.phase
         if phase == .building {
             progressIcon
@@ -150,15 +156,17 @@ private struct StatusIcon: View {
                     }
                 }
         } else {
-            let title = "Xcode Builder · \(phase.rawValue)"
+            let multiple = phase == .running && runningCount > 1
+            let title = multiple ? "\(runningCount) 个任务正在运行" : "Xcode Builder · \(phase.rawValue)"
             Image(systemName: phase.symbol)
                 .accessibilityLabel(title)
                 .help(title)
+            if multiple { Text("\(runningCount)") }
         }
     }
 
     private var buildTitle: String {
-        "\(builder.scheme) · \(builder.buildStep)" + (builder.buildPercent.map { " · \($0)%" } ?? "")
+        "\(builder.project.name) · \(builder.scheme) · \(builder.buildStep)" + (builder.buildPercent.map { " · \($0)%" } ?? "")
     }
 
     private var progressIcon: Image {
@@ -190,6 +198,7 @@ extension Builder.Phase {
         switch self {
         case .ready, .building: "hammer"
         case .loading: "ellipsis.circle"
+        case .queued: "clock"
         case .installing: "arrow.down.to.line"
         case .running: "play.fill"
         case .built: "checkmark.circle.fill"
@@ -209,22 +218,40 @@ private struct Panel: View {
             HStack(spacing: 10) {
                 projectMenu
                 Spacer(minLength: 0)
-                if let builder = projects.current {
-                    actions(builder).fixedSize()
+                if let selection = projects.current {
+                    actions(selection).fixedSize()
                 } else {
                     Button("打开工程…", action: openProject).keyboardShortcut("o")
                 }
             }
             .frame(height: projects.current == nil ? 56 : 76)
-            if let builder = projects.current {
-                ProjectDetails(builder: builder) { showConsole(builder) }
+            if let selection = projects.current {
+                ProjectDetails(selection: selection) { showConsole(selection.builder) }
             }
+            otherTasks
         }
         .padding(.horizontal, 16)
         .frame(width: 396)
         .fixedSize(horizontal: false, vertical: true)
         .onAppear { projects.refreshBranches() }
         .task(id: projects.current?.project.id) { await projects.current?.refreshDevices(reuseDestinations: true) }
+    }
+
+    @ViewBuilder
+    private var otherTasks: some View {
+        let tasks = projects.otherTasks
+        if !tasks.isEmpty {
+            Divider()
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(tasks) { task in
+                        ActivityRow(builder: task, projects: projects) { showConsole(task) }
+                    }
+                }
+            }
+            .frame(height: CGFloat(min(tasks.count, 5)) * 44)
+            .padding(.vertical, 6)
+        }
     }
 
     private func openProject() {
@@ -258,8 +285,10 @@ private struct Panel: View {
                         let detail = [item.branch ?? "", item.qualifier(in: projects.recentProjects)]
                             .filter { !$0.isEmpty }.joined(separator: " · ")
                         let name = detail.isEmpty ? item.name : "\(item.name)  —  \(detail)"
-                        let phase = projects.builders[item.id]?.phase ?? .ready
-                        let title = phase == .ready ? name : "\(name) · \(phase.rawValue)"
+                        let tasks = projects.queue.active.filter { $0.project.id == item.id }
+                        let phase = tasks.first?.phase ?? projects.selections[item.id]?.builder.phase ?? .ready
+                        let state = tasks.count > 1 ? "\(tasks.count) 个任务" : phase.rawValue
+                        let title = phase == .ready ? name : "\(name) · \(state)"
                         Button {
                             projects.open(item.url)
                         } label: {
@@ -306,30 +335,107 @@ private struct Panel: View {
         .help(projects.current?.project.id ?? "Xcode Builder")
     }
 
-    private func actions(_ builder: Builder) -> some View {
-        HStack(spacing: 8) {
+    private func actions(_ selection: ProjectSelection) -> some View {
+        let builder = selection.builder
+        let waiting = !projects.queue.pending.isEmpty
+        return HStack(spacing: 8) {
             if builder.busy {
+                let queued = builder.phase == .queued
                 Button { builder.stop() } label: {
-                    Label("停止", systemImage: "stop.fill")
+                    Label(queued ? "取消" : "停止", systemImage: queued ? "xmark" : "stop.fill")
                         .foregroundStyle(.red).frame(width: 76, height: 32)
                         .background(.red.opacity(0.1), in: Capsule())
                 }
                 .keyboardShortcut(".").buttonStyle(.plain)
             } else {
-                Button("构建", systemImage: "hammer") { builder.build(run: false) }
+                Button("构建", systemImage: "hammer") { selection.build(run: false) }
                     .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
                     .keyboardShortcut("b").disabled(!builder.canBuild)
-                    .help("仅构建（⌘B）")
-                Button { builder.build(run: true) } label: {
+                    .help(waiting ? "排队构建（⌘B）" : "仅构建（⌘B）")
+                Button { selection.build(run: true) } label: {
                     Label("运行", systemImage: "play.fill")
                         .foregroundStyle(.white).frame(width: 76, height: 32)
                         .background(Color.accentColor, in: Capsule())
                 }
                 .keyboardShortcut("r").buttonStyle(.plain).disabled(!builder.canBuild)
-                .help("构建并运行（⌘R）")
+                .help(waiting ? "排队构建并运行（⌘R）" : "构建并运行（⌘R）")
             }
         }
         .controlSize(.large)
+    }
+}
+
+private extension Project {
+    func taskTitle(in projects: [Project]) -> String {
+        let showBranch = projects.contains { $0.name == name && $0.branch != branch }
+        return [name, showBranch ? branch : nil, qualifier(in: projects)]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+private struct ActivityRow: View {
+    let builder: Builder
+    let projects: Projects
+    let showConsole: () -> Void
+    @State private var hovered = false
+
+    private var subtitle: String {
+        let project = builder.project.taskTitle(in: projects.recentProjects)
+        return [project, builder.device?.title].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var status: String {
+        if builder.phase == .building, let percent = builder.buildPercent { return "编译 \(percent)%" }
+        if let position = builder.queuePosition { return "前方 \(position) 项" }
+        return builder.phase.rawValue
+    }
+
+    private var color: Color {
+        switch builder.phase {
+        case .failed: .red
+        case .running: .green
+        case .queued: .secondary
+        default: .accentColor
+        }
+    }
+
+    var body: some View {
+        let queued = builder.phase == .queued
+        let failed = builder.phase == .failed
+        let action = failed ? "查看失败日志" : queued ? "取消排队" : "停止"
+        HStack(spacing: 8) {
+            Button { projects.focus(builder) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: builder.phase.symbol)
+                        .foregroundStyle(color)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(builder.scheme).font(.callout.weight(.medium))
+                        Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Text(status).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                }
+                .frame(height: 44).contentShape(Rectangle())
+            }
+            .help("切换到 \(builder.scheme) · \(subtitle)")
+            .contextMenu { Button("打开控制台", action: showConsole) }
+            Button {
+                if failed { showConsole() } else { builder.stop() }
+            } label: {
+                Image(systemName: failed ? "terminal" : queued ? "xmark" : "stop.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(.quaternary.opacity(0.6), in: Circle())
+            }
+            .accessibilityLabel("\(action) \(builder.scheme)")
+            .help("\(action) · \(builder.scheme)")
+        }
+        .buttonStyle(.plain)
+        .background(.quaternary.opacity(hovered ? 0.6 : 0), in: RoundedRectangle(cornerRadius: 7).inset(by: -4))
+        .onHover { hovered = $0 }
     }
 }
 
@@ -395,7 +501,8 @@ private struct IDE: Identifiable {
 }
 
 private struct ProjectDetails: View {
-    let builder: Builder
+    let selection: ProjectSelection
+    private var builder: Builder { selection.builder }
     let showConsole: () -> Void
     @State private var ide = IDE.lastUsed
 
@@ -408,7 +515,7 @@ private struct ProjectDetails: View {
     var body: some View {
         Divider()
         HStack(spacing: 8) {
-            options.disabled(builder.busy)
+            options
             Spacer(minLength: 0)
             Button(action: showConsole) {
                 Image(systemName: "terminal")
@@ -478,6 +585,16 @@ private struct ProjectDetails: View {
         }
         if builder.phase == .building {
             buildProgress
+        } else if let position = builder.queuePosition {
+            HStack {
+                Label(builder.runAfterBuild ? "等待构建并运行" : "等待构建", systemImage: "clock")
+                Spacer()
+                Text("前方 \(position) 项")
+            }
+            .font(.callout).foregroundStyle(.secondary).padding(.bottom, 10)
+        } else if builder.phase == .installing {
+            Label("正在安装", systemImage: "arrow.down.to.line")
+                .font(.callout).foregroundStyle(.secondary).padding(.bottom, 10)
         }
         if builder.phase == .failed {
             HStack {
@@ -491,39 +608,44 @@ private struct ProjectDetails: View {
                 .buttonStyle(.link)
             }
             .font(.callout).padding(.bottom, 10)
+            .onAppear { builder.unreadFailure = false }
+            .id(builder.id)
         }
     }
 
     private var options: some View {
         let device = builder.device
-        let searching = builder.phase == .loading || builder.refreshing
-        let prompt = builder.devices.contains(where: \.available) ? "选择设备…" : "没有可用设备"
+        let searching = builder.phase == .loading || selection.refreshing
+        let prompt = selection.devices.contains(where: \.available) ? "选择设备…" : "没有可用设备"
         return HStack(spacing: 9) {
             Menu {
-                if builder.appSchemes.isEmpty {
-                    schemeItems(builder.schemes)
+                if !selection.recentSchemes.isEmpty {
+                    Section("最近使用") { schemeItems(selection.recentSchemes) }
+                }
+                if selection.appSchemes.isEmpty {
+                    Section("所有 Scheme") { schemeItems(selection.schemes) }
                 } else {
-                    Section("应用") { schemeItems(builder.appSchemes) }
-                    Section("其他") { schemeItems(builder.schemes.filter { !builder.appSchemes.contains($0) }) }
+                    Section("应用") { schemeItems(selection.appSchemes) }
+                    Section("其他") { schemeItems(selection.schemes.filter { !selection.appSchemes.contains($0) }) }
                 }
             } label: {
                 Label(builder.scheme.isEmpty ? "Scheme" : builder.scheme, systemImage: "cube")
                     .padding(.vertical, 6).contentShape(Rectangle())
             }
-            .disabled(builder.schemes.isEmpty)
+            .disabled(selection.schemes.isEmpty)
             .help("Scheme · \(builder.scheme)")
             Image(systemName: "chevron.right").font(.caption2)
             Menu {
-                if !builder.recentDevices.isEmpty {
-                    Section("最近使用") { deviceItems(builder.recentDevices) }
+                if !selection.recentDevices.isEmpty {
+                    Section("最近使用") { deviceItems(selection.recentDevices) }
                 }
-                Section("所有设备") { deviceItems(builder.devices) }
-                if !searching && !builder.devices.contains(where: \.available) {
+                Section("所有设备") { deviceItems(selection.devices) }
+                if !searching && !selection.devices.contains(where: \.available) {
                     Text("请检查设备连接或模拟器运行时")
                 }
                 Divider()
-                Button("刷新设备列表") { Task { await builder.refreshDevices() } }
-                    .disabled(builder.refreshing)
+                Button("刷新设备列表") { Task { await selection.refreshDevices() } }
+                    .disabled(selection.refreshing)
             } label: {
                 HStack(spacing: 6) {
                     Label(device?.name ?? (searching ? "查找中…" : prompt), systemImage: device?.symbol ?? "iphone")
@@ -543,7 +665,7 @@ private struct ProjectDetails: View {
     private func schemeItems(_ schemes: [String]) -> some View {
         ForEach(schemes, id: \.self) { scheme in
             Button {
-                builder.scheme = scheme
+                selection.select(scheme)
             } label: {
                 if scheme == builder.scheme { Label(scheme, systemImage: "checkmark") }
                 else { Text(scheme) }
@@ -554,7 +676,7 @@ private struct ProjectDetails: View {
     private func deviceItems(_ devices: [Device]) -> some View {
         ForEach(devices) { device in
             Button {
-                builder.select(device)
+                selection.select(device)
             } label: {
                 if device.id == builder.device?.id { Label(device.title, systemImage: "checkmark") }
                 else { Text(device.title) }
@@ -604,11 +726,13 @@ private struct ProjectDetails: View {
 
 private struct LogConsole: View {
     @Bindable var builder: Builder
+    let projects: Projects
     @State private var query = ""
     @FocusState private var searchFocused: Bool
 
     var title: String {
-        [builder.project.name, builder.device?.name].compactMap { $0 }.joined(separator: " · ")
+        [builder.project.taskTitle(in: projects.recentProjects), builder.scheme, builder.device?.title]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private func startFind() {

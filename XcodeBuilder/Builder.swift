@@ -5,14 +5,21 @@ import UserNotifications
 @MainActor @Observable
 final class Projects {
     private(set) var recentProjects: [Project] = []
-    private(set) var builders: [String: Builder] = [:]
-    var current: Builder? { recentProjects.first.flatMap { builders[$0.id] } }
+    private(set) var selections: [String: ProjectSelection] = [:]
+    var current: ProjectSelection? { recentProjects.first.flatMap { selections[$0.id] } }
+    let queue: BuildQueue
+    var unreadFailures: [Builder] {
+        recentProjects.compactMap { selections[$0.id] }.flatMap(\.unreadFailures)
+    }
+    var otherTasks: [Builder] {
+        (queue.active + unreadFailures).filter { $0 !== current?.builder }
+    }
 
-    private let defaults = UserDefaults.standard
-    private let onFailure: (Builder) -> Void
+    private let defaults: UserDefaults
 
-    init(onFailure: @escaping (Builder) -> Void) {
-        self.onFailure = onFailure
+    init(defaults: UserDefaults = .standard, onFailure: @escaping (Builder) -> Void) {
+        self.defaults = defaults
+        queue = BuildQueue(onFailure: onFailure)
         var paths = defaults.stringArray(forKey: "recentProjects") ?? []
         if paths.isEmpty, let url = defaults.url(forKey: "project") {
             let previous = Project(url)
@@ -31,151 +38,207 @@ final class Projects {
     func open(_ url: URL) {
         let project = Project(url)
         let ordered = [project] + recentProjects.filter { $0.id != project.id }
-        // A running task must stay reachable even after ten more projects are opened.
         recentProjects = ordered.prefix(10) + ordered.dropFirst(10).filter {
-            builders[$0.id]?.busy == true || builders[$0.id]?.consoleWindow != nil
+            selections[$0.id]?.hasOpenTasks == true
         }
         defaults.set(recentProjects.prefix(10).map(\.id), forKey: "recentProjects")
-        builders = builders.filter { id, _ in recentProjects.contains { $0.id == id } }
-        if builders[project.id] == nil {
-            builders[project.id] = Builder(project: project, onFailure: onFailure)
+        selections = selections.filter { id, _ in recentProjects.contains { $0.id == id } }
+        if selections[project.id] == nil {
+            selections[project.id] = ProjectSelection(project: project, queue: queue, defaults: defaults)
         }
         current?.load()
+    }
+
+    func focus(_ builder: Builder) {
+        open(builder.project.url)
+        current?.select(builder.scheme)
+        if let device = builder.device { current?.select(device) }
+    }
+
+    func stopAll() {
+        for selection in selections.values { selection.stopAll() }
+    }
+}
+
+@MainActor @Observable
+final class ProjectSelection {
+    let project: Project
+    private let defaults: UserDefaults
+    private let queue: BuildQueue
+    private(set) var schemes: [String] = []
+    private var launches: [String: Project.Launch] = [:]
+    var appSchemes: [String] { schemes.filter { launches[$0] != nil } }
+    private var recentSchemeNames: [String]
+    var recentSchemes: [String] { recentSchemeNames.filter { canRememberScheme($0) } }
+    private(set) var builder: Builder
+    var scheme: String { builder.scheme }
+    var device: Device? { builder.device }
+
+    private struct Destination: Hashable {
+        let scheme: String
+        let deviceID: String?
+    }
+    private var builders: [Destination: Builder] = [:]
+    var unreadFailures: [Builder] { builders.values.filter(\.unreadFailure) }
+    var hasOpenTasks: Bool { builders.values.contains { $0.busy || $0.unreadFailure || $0.consoleWindow != nil } }
+
+    // Discovery can finish after the user has switched to another scheme.
+    private struct Choices {
+        var devices: [Device] = []
+        var destinations: Data?
+        var refreshing = false
+        var preferredID: String?
+    }
+    private var choices: [String: Choices] = [:]
+    var refreshing: Bool { choices[scheme]?.refreshing == true }
+    var devices: [Device] { choices[scheme]?.devices ?? [] }
+    private var recentDeviceIDs: [String]
+    var recentDevices: [Device] {
+        recentDeviceIDs.compactMap { id in devices.first { $0.id == id } }
+    }
+
+    init(project: Project, queue: BuildQueue, defaults: UserDefaults) {
+        self.project = project
+        self.queue = queue
+        self.defaults = defaults
+        recentSchemeNames = defaults.stringArray(forKey: "recentSchemes:\(project.id)") ?? []
+        recentDeviceIDs = defaults.stringArray(forKey: "recentDevices:\(project.id)")
+            ?? defaults.stringArray(forKey: "recentDevices")
+            ?? defaults.string(forKey: "deviceID").map { [$0] } ?? []
+        builder = Builder(project: project, scheme: "", device: nil, launch: nil, queue: queue)
+        builders[Destination(scheme: "", deviceID: nil)] = builder
     }
 
     func stopAll() {
         for builder in builders.values { builder.stop() }
     }
-}
 
-@MainActor @Observable
-final class Builder {
-    enum Phase: String {
-        case ready = "空闲", loading = "读取工程中", building = "编译中", installing = "安装中"
-        case running = "运行中", built = "构建成功", finished = "运行结束", stopped = "已停止", failed = "失败"
+    func builder(for window: NSWindow) -> Builder? {
+        builders.values.first { $0.consoleWindow === window }
     }
 
-    let project: Project
-    private let onFailure: (Builder) -> Void
-    @ObservationIgnored var consoleWindow: NSWindow?
-    private(set) var devices: [Device] = []
-    private var discovery: [String]?
-    private var destinations: Data?
-    var refreshing: Bool { discovery != nil }
-    private var recentDeviceIDs: [String] = []
-    var recentDevices: [Device] {
-        recentDeviceIDs.compactMap { id in devices.first { $0.id == id } }
-    }
-    var device: Device? {
-        if let last = recentDevices.first, last.available { return last }
-        return recentDevices.first(where: \.simulated) ?? devices.first(where: \.booted)
-            ?? devices.first { $0.simulated || $0.platform == "macOS" }
-    }
-    private(set) var schemes: [String] = []
-    private var launches: [String: Project.Launch] = [:]
-    var appSchemes: [String] { schemes.filter { launches[$0] != nil } }
-    private(set) var phase = Phase.ready
-    private(set) var buildStarted = Date()
-    private(set) var buildPercent: Int?
-    private(set) var buildStep = ""
-    private(set) var buildFile: String?
-    private(set) var buildTasks: String?
-    private(set) var failure = ""
-    private(set) var runtimeFailure = false
-    var scheme = "" {
-        didSet {
-            guard oldValue != scheme else { return }
-            devices = []
-            discovery = nil
-            destinations = nil
-            if !scheme.isEmpty {
-                phase = .ready
-                failure = ""
-                defaults.set(scheme, forKey: "scheme:\(project.id)")
-                if !oldValue.isEmpty { Task { await refreshDevices() } }
-            }
+    private func use(_ scheme: String, on device: Device?) {
+        guard self.scheme != scheme || self.device?.id != device?.id else { return }
+        let key = Destination(scheme: scheme, deviceID: device?.id)
+        if let existing = builders[key] {
+            builder = existing
+        } else {
+            builder = Builder(project: project, scheme: scheme, device: device, launch: launches[scheme], queue: queue)
+            builders[key] = builder
         }
     }
-    var showRuntime = false
-    var finding = false
-    @ObservationIgnored lazy var buildLog = Console()
-    @ObservationIgnored lazy var runtimeLog = Console()
-    var console: Console { showRuntime ? runtimeLog : buildLog }
-    var busy: Bool { task != nil }
-    var canBuild: Bool { !busy && !scheme.isEmpty && device != nil }
 
-    private var task: Task<Void, Never>?
-    private var process: Process?
-    private let defaults = UserDefaults.standard
-
-    init(project: Project, onFailure: @escaping (Builder) -> Void) {
-        self.project = project
-        self.onFailure = onFailure
-        recentDeviceIDs = defaults.stringArray(forKey: "recentDevices:\(project.id)")
-            ?? defaults.stringArray(forKey: "recentDevices")
-            ?? defaults.string(forKey: "deviceID").map { [$0] } ?? []
+    private func preferredDevice(for scheme: String) -> Device? {
+        guard let options = choices[scheme] else { return nil }
+        if let id = options.preferredID {
+            if let device = options.devices.first(where: { $0.id == id && $0.available }) { return device }
+            if let previous = builders[Destination(scheme: scheme, deviceID: id)], previous.busy {
+                return previous.device
+            }
+        }
+        let recent = recentDeviceIDs.compactMap { id in options.devices.first { $0.id == id } }
+        if let last = recent.first, last.available { return last }
+        return recent.first(where: \.simulated) ?? options.devices.first(where: \.booted)
+            ?? options.devices.first { $0.simulated || $0.platform == "macOS" }
     }
 
     func refreshDevices(reuseDestinations: Bool = false) async {
-        guard !scheme.isEmpty, !refreshing, !busy || phase == .loading else { return }
-        let args = buildCommand(project.url) + ["-scheme", scheme]
-        discovery = args
+        let scheme = scheme
+        guard !scheme.isEmpty, !refreshing else { return }
+        choices[scheme, default: Choices()].refreshing = true
+        defer { choices[scheme]?.refreshing = false }
+        let args = project.buildCommand + ["-scheme", scheme, "-showdestinations"]
         let key = "destinations:\(project.id):\(scheme)"
-        let cached = reuseDestinations ? destinations : nil
-        async let result = if let cached { cached } else { await queryXcrun(args + ["-showdestinations"]) }
+        let cached = reuseDestinations ? choices[scheme]?.destinations : nil
+        async let result = if let cached { cached } else { await queryXcrun(args) }
         let connected = await Device.connected()
-        guard discovery == args else { return }
-        // Restore only devices still present while Xcode rechecks scheme compatibility.
-        if cached == nil, devices.isEmpty, let ids = defaults.stringArray(forKey: key) {
-            devices = ids.compactMap { id in connected.first { $0.id == id } }
+        if cached == nil, choices[scheme]?.devices.isEmpty == true, let ids = defaults.stringArray(forKey: key) {
+            updateDevices(ids.compactMap { id in connected.first { $0.id == id } }, for: scheme)
         }
         let data = await result
-        guard discovery == args else { return }
         let found = Device.supported(connected, destinations: data)
-        destinations = data.isEmpty ? nil : data
+        choices[scheme]?.destinations = data.isEmpty ? nil : data
         defaults.set(found.map(\.id), forKey: key)
-        if !busy || phase == .loading { devices = found }
-        discovery = nil
+        updateDevices(found, for: scheme)
+    }
+
+    private func updateDevices(_ devices: [Device], for scheme: String) {
+        choices[scheme]?.devices = devices
+        if self.scheme == scheme, !builder.busy {
+            use(scheme, on: preferredDevice(for: scheme))
+        }
+    }
+
+    private func chooseScheme(_ name: String) {
+        defaults.set(name, forKey: "scheme:\(project.id)")
+        use(name, on: preferredDevice(for: name))
+    }
+
+    private func remember(_ value: String, in history: [String], key: String) -> [String] {
+        let recent = [value] + history.filter { $0 != value }.prefix(2)
+        defaults.set(recent, forKey: "\(key):\(project.id)")
+        return recent
+    }
+
+    private func canRememberScheme(_ name: String) -> Bool {
+        // Without shared app schemes Xcode supplies one ungrouped list, including auto-created targets.
+        schemes.contains(name) && (launches.isEmpty || launches[name] != nil)
+    }
+
+    private func rememberScheme(_ name: String) {
+        guard canRememberScheme(name) else { return }
+        recentSchemeNames = remember(name, in: recentSchemes, key: "recentSchemes")
+    }
+
+    func select(_ name: String) {
+        rememberScheme(name)
+        guard name != scheme else { return }
+        chooseScheme(name)
+        Task { await refreshDevices(reuseDestinations: true) }
     }
 
     func select(_ device: Device) {
-        if self.device?.id != device.id {
-            phase = .ready
-            failure = ""
-        }
-        recentDeviceIDs = [device.id] + recentDeviceIDs.filter { $0 != device.id }.prefix(2)
-        defaults.set(recentDeviceIDs, forKey: "recentDevices:\(project.id)")
+        choices[scheme, default: Choices()].preferredID = device.id
+        recentDeviceIDs = remember(device.id, in: recentDeviceIDs, key: "recentDevices")
+        use(scheme, on: device)
+    }
+
+    func build(run: Bool) {
+        guard builder.canBuild, let device else { return }
+        rememberScheme(scheme)
+        select(device)
+        queue.enqueue(builder, run: run)
     }
 
     func load() {
-        guard !busy, schemes.isEmpty else { return }
-        let selected = project
-        start(.loading) {
-            self.launches = selected.launches()
-            let last = self.defaults.string(forKey: "scheme:\(selected.id)")
-            let args = self.buildCommand(selected.url) + ["-list", "-json"]
+        guard schemes.isEmpty, !builder.busy else { return }
+        let loader = builder
+        loader.buildLog.clear()
+        loader.start(.loading) {
+            self.launches = self.project.launches()
+            let last = self.defaults.string(forKey: "scheme:\(self.project.id)")
+            let args = self.project.buildCommand + ["-list", "-json"]
             let useShared = last.map { self.launches[$0] != nil } ?? !self.launches.isEmpty
             if useShared {
                 self.schemes = self.launches.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             } else {
-                let data = try await self.execute(args, capture: true)
+                let data = try await loader.execute(args, capture: true)
                 self.schemes = try Self.schemeNames(from: data)
             }
             guard let first = self.schemes.first else { throw Failure("工程没有可用的 Scheme") }
             let apps = self.appSchemes
             let preferred = apps.first { $0.hasSuffix("-iOS") } ?? apps.first { self.launches[$0]?.product == "\($0).app" }
-            self.scheme = self.schemes.first { $0 == last } ?? apps.first { $0 == selected.name }
-                ?? preferred ?? apps.first ?? self.schemes.first { $0 == selected.name } ?? first
+            self.chooseScheme(self.schemes.first { $0 == last } ?? apps.first { $0 == self.project.name }
+                ?? preferred ?? apps.first ?? self.schemes.first { $0 == self.project.name } ?? first)
             Task {
                 await self.refreshDevices()
                 // Let device discovery finish before Xcode loads the same workspace again.
                 guard useShared else { return }
-                let data = await queryXcrun(args, in: selected.folder)
-                guard let names = try? Self.schemeNames(from: data),
-                      let first = names.first else { return }
+                let data = await queryXcrun(args, in: self.project.folder)
+                guard let names = try? Self.schemeNames(from: data), let first = names.first else { return }
                 self.schemes = names
-                if !names.contains(self.scheme), !self.busy {
-                    self.scheme = self.appSchemes.first ?? first
+                if !names.contains(self.scheme), !self.builder.busy {
+                    self.select(self.appSchemes.first ?? first)
                 }
             }
         }
@@ -187,17 +250,117 @@ final class Builder {
         let list = try JSONDecoder().decode(List.self, from: data)
         return list.workspace?.schemes ?? list.project?.schemes ?? []
     }
+}
 
-    private func buildCommand(_ url: URL) -> [String] {
+private extension Project {
+    var buildCommand: [String] {
         ["xcodebuild", url.pathExtension == "xcworkspace" ? "-workspace" : "-project", url.path]
     }
+}
 
-    func build(run: Bool) {
-        guard canBuild, let device else { return }
-        select(device)
-        let configuration = launches[scheme]?.configuration ?? "Debug"
-        let args = buildCommand(project.url) + ["-scheme", scheme, "-configuration", configuration,
-                                               "-destination", device.destination]
+private struct Failure: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+@MainActor @Observable
+final class BuildQueue {
+    // The head owns xcodebuild until its settings are captured or the process exits.
+    private(set) var pending: [Builder] = []
+    private(set) var running: [Builder] = []
+    var active: [Builder] { pending + running }
+    let onFailure: (Builder) -> Void
+
+    init(onFailure: @escaping (Builder) -> Void) {
+        self.onFailure = onFailure
+    }
+
+    fileprivate func enqueue(_ builder: Builder, run: Bool) {
+        builder.prepare(run: run)
+        pending.append(builder)
+        if pending.count == 1 { builder.startBuild() }
+    }
+
+    fileprivate func didCompile(_ builder: Builder) {
+        precondition(pending.first === builder)
+        running.append(builder)
+        advance()
+    }
+
+    fileprivate func remove(_ builder: Builder) {
+        if pending.first === builder {
+            advance()
+        } else {
+            pending.removeAll { $0 === builder }
+            running.removeAll { $0 === builder }
+        }
+    }
+
+    private func advance() {
+        pending.removeFirst()
+        pending.first?.startBuild()
+    }
+}
+
+@MainActor @Observable
+final class Builder: Identifiable {
+    enum Phase: String {
+        case ready = "空闲", loading = "读取工程中", queued = "排队中", building = "编译中", installing = "安装中"
+        case running = "运行中", built = "构建成功", finished = "运行结束", stopped = "已停止", failed = "失败"
+    }
+
+    let project: Project
+    let scheme: String
+    let device: Device?
+    private let launchInfo: Project.Launch?
+    private let queue: BuildQueue
+    private(set) var runAfterBuild = false
+    private var bundleID: String?
+    @ObservationIgnored var consoleWindow: NSWindow?
+    private(set) var phase = Phase.ready
+    private(set) var buildStarted = Date()
+    private(set) var buildPercent: Int?
+    private(set) var buildStep = ""
+    private(set) var buildFile: String?
+    private(set) var buildTasks: String?
+    private(set) var failure = ""
+    private(set) var runtimeFailure = false
+    var unreadFailure = false
+    var showRuntime = false
+    var finding = false
+    @ObservationIgnored lazy var buildLog = Console()
+    @ObservationIgnored lazy var runtimeLog = Console()
+    var console: Console { showRuntime ? runtimeLog : buildLog }
+    var busy: Bool { task != nil || phase == .queued }
+    var queuePosition: Int? { phase == .queued ? queue.pending.firstIndex { $0 === self } : nil }
+    var canBuild: Bool { !busy && !scheme.isEmpty && device != nil }
+
+    private var task: Task<Void, Never>?
+    private var process: Process?
+
+    fileprivate init(project: Project, scheme: String, device: Device?, launch: Project.Launch?, queue: BuildQueue) {
+        self.project = project
+        self.scheme = scheme
+        self.device = device
+        launchInfo = launch
+        self.queue = queue
+    }
+
+    fileprivate func prepare(run: Bool) {
+        runAfterBuild = run
+        phase = .queued
+        unreadFailure = false
+        failure = ""
+        showRuntime = false
+        buildLog.clear()
+        runtimeLog.clear()
+    }
+
+    fileprivate func startBuild() {
+        let configuration = launchInfo?.configuration ?? "Debug"
+        guard let device else { preconditionFailure("A queued build must have a destination") }
+        let args = project.buildCommand + ["-scheme", scheme, "-configuration", configuration,
+                                           "-destination", device.destination]
         buildStarted = Date()
         buildPercent = nil
         buildStep = "准备构建"
@@ -205,28 +368,23 @@ final class Builder {
         buildTasks = nil
         start(.building) {
             try await self.compile(args)
-            self.notifyBuild("构建成功")
-            guard run else {
+            guard self.runAfterBuild else {
+                self.notifyBuild("构建成功")
                 self.phase = .built
                 return
             }
-            self.phase = .installing
+            self.buildStep = "读取构建设置"
             let data = try await self.execute(args + ["-showBuildSettings", "-json"], capture: true)
+            self.notifyBuild("构建成功")
+            self.phase = .installing
+            self.queue.didCompile(self)
             try await self.launch(settings: data, on: device)
             self.phase = .finished
         }
     }
 
-    // Xcode broadcasts progress without a project or process ID. Only one build can report percentages.
-    private static var reportingProgress = false
-
+    // Xcode broadcasts progress without a project or process ID. Only the queue head listens.
     private func compile(_ args: [String]) async throws {
-        if Self.reportingProgress {
-            try await execute(args + ["-IDEPostProgressNotifications=NO", "build"])
-            return
-        }
-        Self.reportingProgress = true
-        defer { Self.reportingProgress = false }
         let center = DistributedNotificationCenter.default()
         let name = Notification.Name("IDEBuildOperationProgressNotification")
         let observer = center.addObserver(forName: name, object: nil, queue: .main) { notification in
@@ -277,7 +435,7 @@ final class Builder {
         let apps = try JSONDecoder().decode([Target].self, from: settings).filter {
             $0.buildSettings["PRODUCT_TYPE"] == "com.apple.product-type.application"
         }
-        let app = apps.first { $0.buildSettings["FULL_PRODUCT_NAME"] == launches[scheme]?.product }
+        let app = apps.first { $0.buildSettings["FULL_PRODUCT_NAME"] == launchInfo?.product }
             ?? apps.first { $0.target == scheme } ?? (apps.count == 1 ? apps.first : nil)
         guard let settings = app?.buildSettings, let dir = settings["TARGET_BUILD_DIR"],
               let name = settings["FULL_PRODUCT_NAME"], let bundle = settings["PRODUCT_BUNDLE_IDENTIFIER"] else {
@@ -290,7 +448,12 @@ final class Builder {
             showRuntime = true
             try await execute([], executable: URL(filePath: dir).appending(path: executable))
             return
-        } else if device.simulated {
+        }
+        if let other = queue.running.first(where: { $0.device?.id == device.id && $0.bundleID == bundle }) {
+            throw Failure("\(other.project.name) · \(other.scheme) 已在此设备上运行同一 App（\(bundle)），请先停止或切换设备")
+        }
+        bundleID = bundle
+        if device.simulated {
             try await execute(["simctl", "bootstatus", device.id, "-b"])
             try await execute(["simctl", "install", device.id, path])
             showSimulator(device.id)
@@ -318,7 +481,7 @@ final class Builder {
     }
 
     private func notifyBuild(_ title: String) {
-        guard defaults.bool(forKey: "buildNotifications") else { return }
+        guard UserDefaults.standard.bool(forKey: "buildNotifications") else { return }
         let content = UNMutableNotificationContent()
         content.title = "\(project.name) · \(title)"
         content.body = scheme + (device.map { " · " + $0.name } ?? "")
@@ -327,18 +490,25 @@ final class Builder {
     }
 
     func stop() {
+        if phase == .queued {
+            phase = .stopped
+            queue.remove(self)
+            return
+        }
         task?.cancel()
         if let process, process.isRunning { process.terminate() }
     }
 
-    private func start(_ phase: Phase, operation: @escaping () async throws -> Void) {
+    fileprivate func start(_ phase: Phase, operation: @escaping () async throws -> Void) {
         self.phase = phase
         failure = ""
         showRuntime = false
         task = Task {
-            defer { task = nil }
-            buildLog.clear()
-            runtimeLog.clear()
+            defer {
+                task = nil
+                bundleID = nil
+                if phase == .building { queue.remove(self) }
+            }
             do {
                 try await operation()
             } catch is CancellationError {
@@ -347,21 +517,17 @@ final class Builder {
                 failure = error.localizedDescription
                 runtimeFailure = self.phase == .running
                 showRuntime = runtimeFailure
-                if phase == .building { notifyBuild("构建失败") }
+                unreadFailure = phase == .building
+                if self.phase == .building { notifyBuild("构建失败") }
                 self.phase = .failed
                 console.append("\n\(failure)\n")
-                onFailure(self)
+                queue.onFailure(self)
             }
         }
     }
 
-    private struct Failure: LocalizedError {
-        let errorDescription: String?
-        init(_ message: String) { errorDescription = message }
-    }
-
     @discardableResult
-    private func execute(_ arguments: [String], capture: Bool = false, executable: URL = URL(filePath: "/usr/bin/xcrun")) async throws -> Data {
+    fileprivate func execute(_ arguments: [String], capture: Bool = false, executable: URL = URL(filePath: "/usr/bin/xcrun")) async throws -> Data {
         try Task.checkCancellation()
         let command = Process()
         command.executableURL = executable
@@ -406,8 +572,11 @@ final class Builder {
         log.flush()
         let data = await result?.value ?? Data()
         try Task.checkCancellation()
+        if command.terminationReason == .uncaughtSignal {
+            throw Failure("\(phase.rawValue.dropLast())被信号 \(command.terminationStatus) 终止")
+        }
         guard command.terminationStatus == 0 else {
-            throw Failure("\(phase.rawValue.dropLast())失败（\(command.terminationStatus)）")
+            throw Failure("\(phase.rawValue.dropLast())失败（退出码 \(command.terminationStatus)）")
         }
         return data
     }
