@@ -123,6 +123,12 @@ struct ProjectTests {
         precondition(projects.otherTasks.map(\.scheme) == ["Gamma", "Beta"])
         print("Three apps running across two projects")
 
+        let previousBuild = beta.buildStarted
+        beta.stop(rerun: true)
+        try await wait { beta.buildStarted > previousBuild && log(beta.runtimeLog).contains("Beta") }
+        precondition(beta.phase == .running && a.builder === alpha)
+        precondition(projects.queue.running.count == 3 && projects.queue.pending.isEmpty)
+
         beta.stop()
         try await wait { beta.phase == .stopped }
         precondition(alpha.phase == .running && gamma.phase == .running)

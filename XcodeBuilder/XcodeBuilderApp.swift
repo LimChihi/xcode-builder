@@ -10,13 +10,10 @@ struct XcodeBuilderApp: App {
         MenuBarExtra {
             Panel(projects: delegate.projects, showConsole: delegate.showConsole)
         } label: {
-            let projects = delegate.projects
-            if let builder = projects.queue.pending.first ?? projects.unreadFailures.first
-                ?? projects.queue.running.first ?? projects.current?.builder {
-                StatusIcon(builder: builder, runningCount: projects.queue.running.filter { $0.phase == .running }.count,
-                           searching: projects.current?.refreshing == true).id(builder.id)
+            if let builder = delegate.projects.queue.pending.first, builder.phase == .building {
+                BuildStatusIcon(builder: builder).id(builder.id)
             } else {
-                Image(systemName: "hammer")
+                Image(systemName: "hammer").accessibilityLabel("Xcode Builder")
             }
         }
         .menuBarExtraStyle(.window)
@@ -129,40 +126,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 }
 
-private struct StatusIcon: View {
+private struct BuildStatusIcon: View {
     let builder: Builder
-    let runningCount: Int
-    let searching: Bool
     @State private var angle = 0.0
 
     var body: some View {
-        let loading = builder.phase == .ready && builder.device == nil && searching
-        let phase = loading ? Builder.Phase.loading : builder.phase
-        if phase == .building {
-            progressIcon
-                .accessibilityLabel(buildTitle)
-                .task(id: buildTitle) {
-                    // MenuBarExtra doesn't forward .help to the status button.
-                    let button = NSApp.windows.lazy.compactMap(\.contentView).compactMap { statusButton(in: $0) }.first
-                    defer { button?.toolTip = nil }
-                    while !Task.isCancelled {
-                        let elapsed = Duration.seconds(Int(-builder.buildStarted.timeIntervalSinceNow))
-                        let time = elapsed.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1)))
-                        let title = "\(buildTitle) · \(time)"
-                        if button?.toolTip != title { button?.toolTip = title }
-                        let waiting = builder.buildPercent == nil
-                        if waiting { angle += 30 }
-                        try? await Task.sleep(for: .milliseconds(waiting ? 100 : 1000))
-                    }
+        progressIcon
+            .accessibilityLabel(buildTitle)
+            .task(id: buildTitle) {
+                // MenuBarExtra doesn't forward .help to the status button.
+                let button = NSApp.windows.lazy.compactMap(\.contentView).compactMap { statusButton(in: $0) }.first
+                defer { button?.toolTip = nil }
+                while !Task.isCancelled {
+                    let elapsed = Duration.seconds(Int(-builder.buildStarted.timeIntervalSinceNow))
+                    let time = elapsed.formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1)))
+                    let title = "\(buildTitle) · \(time)"
+                    if button?.toolTip != title { button?.toolTip = title }
+                    let waiting = builder.buildPercent == nil
+                    if waiting { angle += 30 }
+                    try? await Task.sleep(for: .milliseconds(waiting ? 100 : 1000))
                 }
-        } else {
-            let multiple = phase == .running && runningCount > 1
-            let title = multiple ? "\(runningCount) 个任务正在运行" : "Xcode Builder · \(phase.rawValue)"
-            Image(systemName: phase.symbol)
-                .accessibilityLabel(title)
-                .help(title)
-            if multiple { Text("\(runningCount)") }
-        }
+            }
     }
 
     private var buildTitle: String {
@@ -341,6 +325,11 @@ private struct Panel: View {
         return HStack(spacing: 8) {
             if builder.busy {
                 let queued = builder.phase == .queued
+                if builder.phase == .running {
+                    Button("重新构建并运行", systemImage: "arrow.clockwise") { builder.stop(rerun: true) }
+                        .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
+                        .help("重新构建并运行")
+                }
                 Button { builder.stop() } label: {
                     Label(queued ? "取消" : "停止", systemImage: queued ? "xmark" : "stop.fill")
                         .foregroundStyle(.red).frame(width: 76, height: 32)
@@ -421,21 +410,28 @@ private struct ActivityRow: View {
             }
             .help("切换到 \(builder.scheme) · \(subtitle)")
             .contextMenu { Button("打开控制台", action: showConsole) }
-            Button {
-                if failed { showConsole() } else { builder.stop() }
-            } label: {
-                Image(systemName: failed ? "terminal" : queued ? "xmark" : "stop.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .background(.quaternary.opacity(0.6), in: Circle())
+            if builder.phase == .running {
+                taskButton("重新构建并运行", symbol: "arrow.clockwise") { builder.stop(rerun: true) }
             }
-            .accessibilityLabel("\(action) \(builder.scheme)")
-            .help("\(action) · \(builder.scheme)")
+            taskButton(action, symbol: failed ? "terminal" : queued ? "xmark" : "stop.fill") {
+                if failed { showConsole() } else { builder.stop() }
+            }
         }
         .buttonStyle(.plain)
         .background(.quaternary.opacity(hovered ? 0.6 : 0), in: RoundedRectangle(cornerRadius: 7).inset(by: -4))
         .onHover { hovered = $0 }
+    }
+
+    private func taskButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .background(.quaternary.opacity(0.6), in: Circle())
+        }
+        .accessibilityLabel("\(title) \(builder.scheme)")
+        .help("\(title) · \(builder.scheme)")
     }
 }
 

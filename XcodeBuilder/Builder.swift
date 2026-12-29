@@ -337,6 +337,7 @@ final class Builder: Identifiable {
 
     private var task: Task<Void, Never>?
     private var process: Process?
+    private var rerunAfterStop = false
 
     fileprivate init(project: Project, scheme: String, device: Device?, launch: Project.Launch?, queue: BuildQueue) {
         self.project = project
@@ -489,12 +490,13 @@ final class Builder: Identifiable {
         UNUserNotificationCenter.current().add(request)
     }
 
-    func stop() {
+    func stop(rerun: Bool = false) {
         if phase == .queued {
             phase = .stopped
             queue.remove(self)
             return
         }
+        rerunAfterStop = rerun && phase == .running
         task?.cancel()
         if let process, process.isRunning { process.terminate() }
     }
@@ -508,6 +510,10 @@ final class Builder: Identifiable {
                 task = nil
                 bundleID = nil
                 if phase == .building { queue.remove(self) }
+                if rerunAfterStop {
+                    rerunAfterStop = false
+                    queue.enqueue(self, run: true)
+                }
             }
             do {
                 try await operation()
